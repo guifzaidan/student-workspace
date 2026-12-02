@@ -12262,8 +12262,19 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
     var alvo = arquivoPendente;
     arquivoPendente = null;
     if (!alvo) return false;
+    /* A trava contra texto sumindo: ver `encolheuDeUmaVez`. Segurada, a
+       escrita não sai, nem no fechamento da aba; fica pendente até a pessoa
+       decidir. */
+    if (encolheuDeUmaVez(alvo)) {
+      arquivoPendente = alvo;
+      perguntarEncolhimento(alvo);
+      return false;
+    }
+    var confirmouEncolher = !!alvo._encolherOk, base = alvo._gravado;
+    alvo._encolherOk = false;
+    alvo._gravado = alvo.corpo;
     gravar({ acao: "arquivo.salvar", id: alvo.id, nome: alvo.nome,
-             desc: alvo.desc || "", corpo: alvo.corpo,
+             desc: alvo.desc || "", corpo: alvo.corpo, confirmaEncolher: confirmouEncolher,
              /* As notas vão na mesma escrita do corpo: elas se prendem a
                 marcas que vivem dentro dele, e gravar em dois tempos abriria
                 uma janela com uma coisa salva e a outra não. */
@@ -12272,8 +12283,72 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
                 em qualquer aparelho. */
              margem: alvo.margem || MARGEM_PADRAO,
              postits: alvo.postits || [],
-             propostasIA: alvo.propostasIA || "" });
+             propostasIA: alvo.propostasIA || "" }).then(function (r) {
+      /* O servidor tem a mesma trava, para a aba antiga que não tem esta:
+         recusada, a escrita não entrou, e o que vale de referência continua
+         sendo o que está no banco. */
+      if (r && r.recusado === "encolheu") {
+        alvo._gravado = base;
+        avisar("error", "O arquivo não foi gravado",
+          "Ele perderia mais da metade do texto de uma vez. O que está no banco continua inteiro: recarregue a página.");
+      }
+    });
     return comBanco && (alvo.corpo || "").length > TETO_KEEPALIVE - 4000;
+  }
+
+  /* ── A trava contra texto sumindo ──
+     Um caderno de 36 mil palavras já perdeu quase tudo numa gravação só: o
+     resto do texto foi parar fora do editor e a escrita seguinte gravou o que
+     sobrou. Qualquer que seja o caminho, o desenho é este: o corpo encolhe de
+     uma vez em relação ao último gravado. Apagar digitando nunca faz isso
+     (cada pausa de 400ms grava e anda a referência); quem faz é selecionar e
+     apagar um bloco grande, ou um defeito. Nos dois casos a gravação espera a
+     pessoa confirmar, como toda exclusão no sistema, e desistir devolve o
+     texto à tela. A referência é o corpo como veio do banco ou como foi
+     gravado por último. */
+  var TETO_ENCOLHER = 5000, perguntandoEncolher = null;
+  function encolheuDeUmaVez(alvo) {
+    if (alvo._encolherOk) return false;
+    var antes = alvo._gravado, agora = alvo.corpo || "";
+    if (typeof antes !== "string") return false;
+    return antes.length - agora.length > TETO_ENCOLHER && agora.length < antes.length * 0.7;
+  }
+  function palavrasDe(html) {
+    var tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    return (tmp.textContent.match(/\S+/g) || []).length;
+  }
+  function perguntarEncolhimento(alvo) {
+    /* Outra caixa que tomou o lugar desta não pode deixar a gravação presa
+       para sempre: com a caixa fechada, pergunta de novo. */
+    if (perguntandoEncolher && !dialogoOverlay.hidden) return;
+    perguntandoEncolher = alvo;
+    var antes = palavrasDe(alvo._gravado), agora = palavrasDe(alvo.corpo || "");
+    perguntar({
+      titulo: "Apagar boa parte do arquivo?",
+      descricao: ["\"" + alvo.nome + "\" ia de ", { forte: antes.toLocaleString("pt-BR") + " palavras" }, " para ",
+        { forte: agora.toLocaleString("pt-BR") }, " de uma vez. Se você não apagou esse texto de propósito, desfaça: ele volta para a tela como estava na última gravação."],
+      rotuloOk: "Manter apagado",
+      rotuloCancelar: "Desfazer",
+      onConfirmar: function () {
+        perguntandoEncolher = null;
+        alvo._encolherOk = true;
+        if (arquivoPendente !== alvo) { if (arquivoPendente) gravarArquivoAgora(); arquivoPendente = alvo; }
+        gravarArquivoAgora();
+      },
+      onCancelar: function () {
+        perguntandoEncolher = null;
+        if (arquivoPendente === alvo) arquivoPendente = null;
+        alvo.corpo = alvo._gravado;
+        if (arquivoAberto === alvo) {
+          arquivoCorpo.innerHTML = corpoComPropostas(alvo);
+          montarMapas();
+          montarIndice();
+          agendarPaginar();
+        }
+        avisar("success", "Texto de volta", "O arquivo voltou a ter " + antes.toLocaleString("pt-BR") + " palavras.");
+      }
+    });
   }
 
   /* `pagehide` é o último aviso confiável antes de a página sumir, inclusive
@@ -12325,8 +12400,20 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
 
   /* O item sai por onde estava: o que vinha antes continua na lista, o que
      vinha depois recomeça numa nova, e o parágrafo fica entre as duas. */
-  function soltarItem(item) {
+  /* A lista de um item, garantida: um item solto ganha a dele antes. Sem isto
+     o "pai do item" podia ser o próprio editor, e mexer na "lista" movia o
+     caderno inteiro para fora dele. Devolve nulo se mesmo assim não há lista,
+     e quem chamou não mexe em nada. */
+  function listaDoItem(item) {
+    if (!item || !item.parentElement) return null;
+    if (!/^(UL|OL)$/.test(item.parentElement.tagName)) consertarEstrutura(arquivoCorpo);
     var lista = item.parentElement;
+    return lista && /^(UL|OL)$/.test(lista.tagName) && lista !== arquivoCorpo && arquivoCorpo.contains(lista) ? lista : null;
+  }
+
+  function soltarItem(item) {
+    var lista = listaDoItem(item);
+    if (!lista) return;
     var p = document.createElement("p");
     p.innerHTML = item.innerHTML || "<br>";
 
@@ -13245,6 +13332,67 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
      itálico, sublinhado, riscado, cor, fundo, centralizado e à direita. As
      tabelas passam como vieram, porque a largura das colunas e o fundo das
      células são a própria tabela. */
+
+  /* ── O conserto da estrutura ──
+     Duas formas quebradas que o texto colado traz, e que já custaram caro:
+     - o item de lista solto, sem <ul> em volta (o ChatGPT, o Gemini e os sites
+       mandam assim quando a seleção pega só os itens). Com ele direto no editor,
+       o Backspace no começo do item tratava o próprio editor como a lista e
+       jogava o item e o resto do caderno para fora dele: foi assim que 32 mil
+       palavras sumiram de uma vez;
+     - o título ou parágrafo com blocos dentro (um <h2> com 106 parágrafos e
+       listas): a seção inteira aparece com a letra do título.
+     Aqui o item solto ganha a lista dele, e o título com blocos se abre: a
+     primeira linha continua título e o resto volta a ser texto. Roda no que se
+     cola, no arquivo que se abre e antes de mexer em lista. Devolve quantas
+     peças consertou. */
+  var BLOCO_ESTRUTURA = /^(P|DIV|H[1-6]|UL|OL|LI|TABLE|BLOCKQUOTE|PRE|FIGURE|DETAILS|HR|SECTION|ARTICLE)$/;
+  function consertarEstrutura(raiz) {
+    var n = 0;
+    Array.prototype.slice.call(raiz.querySelectorAll("li")).forEach(function (li) {
+      var pai = li.parentNode;
+      if (!pai || /^(UL|OL)$/.test(pai.nodeName)) return;
+      var lista = document.createElement("ul");
+      pai.insertBefore(lista, li);
+      for (var x = li; x && (x.nodeName === "LI" || (x.nodeType === 3 && !x.textContent.trim()));) {
+        var prox = x.nextSibling;
+        lista.appendChild(x);
+        x = prox;
+      }
+      n++;
+    });
+    for (var guarda = 0; guarda < 2000; guarda++) {
+      var quebrado = Array.prototype.find.call(raiz.querySelectorAll("h1,h2,h3,h4,h5,h6,p"), function (el) {
+        return Array.prototype.some.call(el.children, function (f) { return BLOCO_ESTRUTURA.test(f.tagName); });
+      });
+      if (!quebrado) break;
+      abrirBlocoQuebrado(quebrado);
+      n++;
+    }
+    return n;
+  }
+  function abrirBlocoQuebrado(el) {
+    var tag = el.tagName.toLowerCase(), pedacos = [], solto = null;
+    Array.prototype.slice.call(el.childNodes).forEach(function (no) {
+      if (no.nodeType === 1 && BLOCO_ESTRUTURA.test(no.tagName)) { solto = null; pedacos.push(no); return; }
+      if (no.nodeType === 3 && !no.textContent.trim() && !solto) return;
+      if (!solto) { solto = document.createElement("p"); pedacos.push(solto); }
+      solto.appendChild(no);
+    });
+    /* A primeira linha é a que era o título: ela fica com a etiqueta e os
+       atributos dele. Se ela já é um bloco (um parágrafo dentro do título), é
+       ele que vira o título; lista ou tabela não viram, e ficam como estão. */
+    var primeira = pedacos[0];
+    if (primeira && /^(P|DIV)$/.test(primeira.tagName) && !Array.prototype.some.call(primeira.children, function (f) { return BLOCO_ESTRUTURA.test(f.tagName); })) {
+      var topo = document.createElement(tag);
+      Array.prototype.forEach.call(el.attributes, function (a) { topo.setAttribute(a.name, a.value); });
+      while (primeira.firstChild) topo.appendChild(primeira.firstChild);
+      pedacos[0] = topo;
+    }
+    if (pedacos.length) el.replaceWith.apply(el, pedacos);
+    else el.remove();
+  }
+
   function colado(html) {
     var molde = document.createElement("template");
     molde.innerHTML = html;
@@ -13269,6 +13417,8 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
       if (/(^|\s)Mso/.test(el.className)) el.removeAttribute("class");
       if (el.tagName === "SPAN" && !el.attributes.length) desembrulhar(el);
     });
+    /* Item solto e título com blocos dentro não entram como vieram. */
+    consertarEstrutura(raiz);
     return molde;
   }
 
@@ -13438,6 +13588,10 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
     if (molde && (molde.content.textContent.trim() || (!imagens.length && molde.content.querySelector("img")))) {
       e.preventDefault();
       document.execCommand("insertHTML", false, molde.innerHTML);
+      /* O navegador encaixa o que entra no bloco em que se está, e esse encaixe
+         também pode deixar item solto ou título com blocos dentro: conferido de
+         novo, agora no texto. */
+      consertarEstrutura(arquivoCorpo);
       var ultima = figurarImagensSoltas(imagens);
       var sel = window.getSelection();
       if (ultima && (!sel.rangeCount || !sel.anchorNode.isConnected)) {
@@ -15666,9 +15820,21 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
       if (r.compareBoundaryPoints(Range.END_TO_END, dentro) < 0) dentro.setEnd(r.endContainer, r.endOffset);
       return !dentro.collapsed;
     });
-    return achadas.filter(function (el) {
+    achadas = achadas.filter(function (el) {
       return !achadas.some(function (outro) { return outro !== el && el.contains(outro); });
     });
+    /* Uma <div> que embrulha outros blocos nunca é a linha: com o cursor entre
+       dois blocos dela, ela era a única achada, e o título, a lista ou o
+       alinhamento pegavam o embrulho inteiro, com o resto do texto dentro. A
+       linha certa é o bloco ao lado do cursor. */
+    var semEmbrulho = achadas.filter(function (el) { return !(el.tagName === "DIV" && el.querySelector(FOLHAS)); });
+    if (semEmbrulho.length || !achadas.length) return semEmbrulho;
+    var pai = r.startContainer, junto = pai.nodeType === 1 ? (pai.childNodes[r.startOffset] || pai.childNodes[r.startOffset - 1]) : null;
+    var linha = junto && junto.nodeType === 1 ? junto : null;
+    while (linha && linha.querySelector && linha.querySelector(FOLHAS) && !(ehFolha(linha) && linha.tagName !== "DIV")) {
+      linha = linha.querySelector(FOLHAS);
+    }
+    return linha && ehFolha(linha) && !(linha.tagName === "DIV" && linha.querySelector(FOLHAS)) ? [linha] : [];
   }
 
   function depoisDeMexer() {
@@ -15936,6 +16102,11 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
       var atual = el.tagName.toLowerCase();
       if (atual === tag) return;
       if (!/^(p|h[1-6]|div)$/.test(atual)) { recusa = "bloco"; return; }
+      /* Embrulho com outros blocos dentro não vira título nem parágrafo: com o
+         cursor entre dois blocos dele, ele era a única folha achada, e virava
+         um título com o resto do texto inteiro lá dentro (um caderno chegou a
+         ter um <h2> com 106 blocos). */
+      if (el.querySelector(FOLHAS)) { recusa = "bloco"; return; }
       var novo = trocarEtiqueta(el, tag, trocas);
       if (tag === "p") novo.removeAttribute("id");
       /* O texto colado traz o tamanho escrito em cada trecho (10pt, 8pt), e
@@ -16140,7 +16311,8 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
   }
 
   function recuarItem(li, dir, trocas) {
-    var lista = li.parentElement;
+    var lista = listaDoItem(li);
+    if (!lista) return;
     /* O recuo por margem, do primeiro item (abaixo), sai antes de o item
        subir de nível ou deixar a lista. */
     var margem = parseFloat(li.style.marginLeft) || 0;
@@ -16235,8 +16407,9 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
         return;
       }
       if (f.tagName === "LI") {
-        alvo = f.parentElement;
-        while (alvo.parentElement && alvo.parentElement.tagName === "LI") alvo = alvo.parentElement.parentElement;
+        alvo = listaDoItem(f);
+        if (!alvo) return;
+        while (alvo.parentElement && alvo.parentElement.tagName === "LI" && /^(UL|OL)$/.test(alvo.parentElement.parentElement.tagName)) alvo = alvo.parentElement.parentElement;
       } else if (!/^(P|H[1-6]|DIV)$/.test(f.tagName)) {
         return;
       }
@@ -17010,6 +17183,43 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
   camadaFolhas.className = "folhas-a4";
   camadaFolhas.setAttribute("aria-hidden", "true");
   folhaDoTexto.insertBefore(camadaFolhas, folhaDoTexto.firstChild);
+
+  /* A guarda da folha. Só se grava o que está dentro do `#arquivoCorpo`: um
+     trecho que, por qualquer caminho, vá parar ao lado dele, ainda na folha,
+     aparece na tela, mas some do arquivo na gravação seguinte. Foi assim que um
+     caderno de 36 mil palavras perdeu tudo depois de um título: o resto ficou
+     fora do editor, abaixo da última página, e a gravação cortou ali. Aqui o
+     que chega à folha e não é dela volta para o fim do texto (é de lá que um
+     corte assim sempre arranca), antes de a gravação, que espera 400ms, sair.
+     Uma cópia rasa do próprio editor, que é o que o navegador cria ao partir um
+     elemento ao meio, devolve os filhos e some. */
+  var DA_FOLHA = [camadaFolhas, arquivoCorpo, $("camadaPostits")];
+  new MutationObserver(function (mudancas) {
+    var voltou = 0;
+    mudancas.forEach(function (m) {
+      Array.prototype.forEach.call(m.addedNodes, function (no) {
+        if (DA_FOLHA.indexOf(no) >= 0 || no.parentNode !== folhaDoTexto) return;
+        if (no.nodeType === 3 && !no.textContent.trim()) return;
+        if (no.nodeType !== 1 && no.nodeType !== 3) return;
+        if (no.nodeType === 1 && (no.id === "arquivoCorpo" || no.classList.contains("arquivo-corpo"))) {
+          while (no.firstChild) arquivoCorpo.appendChild(no.firstChild);
+          no.remove();
+        } else if (no.nodeType === 3 || getComputedStyle(no).display.indexOf("inline") === 0) {
+          var p = document.createElement("p");
+          arquivoCorpo.appendChild(p);
+          p.appendChild(no);
+        } else {
+          arquivoCorpo.appendChild(no);
+        }
+        voltou++;
+      });
+    });
+    if (!voltou) return;
+    consertarEstrutura(arquivoCorpo);
+    console.warn("[folha] " + voltou + " trecho(s) fora do editor voltaram para o texto.");
+    if (arquivoAberto) salvarTexto();
+  }).observe(folhaDoTexto, { childList: true });
+
   var regrasPaginas = document.createElement("style");
   document.head.appendChild(regrasPaginas);
   var comPaginas = true, paginasNaTela = false;
@@ -24761,6 +24971,10 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
        título". Montado por nó, e não por string, porque o nome é texto de quem
        usa e não pode virar marcação. */
     if (!d.corpo) d.corpo = "<p><br></p>";
+    /* A referência da trava contra texto sumindo (ver `encolheuDeUmaVez`): o
+       corpo como chegou do banco. Reabrir o mesmo arquivo não a troca, porque
+       o que mudou desde a última gravação ainda não é dele. */
+    if (typeof d._gravado !== "string") d._gravado = d.corpo;
     arquivoCorpo.innerHTML = corpoComPropostas(d);
     montarMapas();
     /* O arquivo de antes trazia o próprio nome como primeira linha, copiado de
@@ -24773,6 +24987,12 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
       primeira.remove();
       if (!arquivoCorpo.firstElementChild) arquivoCorpo.innerHTML = "<p><br></p>";
       d.corpo = arquivoCorpo.innerHTML;
+    }
+    /* O arquivo que já chegou quebrado (item solto, título com a seção inteira
+       dentro) sai consertado da abertura, e o conserto vai para o banco. */
+    if (consertarEstrutura(arquivoCorpo)) {
+      d.corpo = semMapaMontado(semBloco(semPropostas(arquivoCorpo)));
+      agendarGravarArquivo();
     }
     limparBloco();
     editor.scrollTop = 0;

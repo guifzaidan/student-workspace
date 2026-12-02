@@ -335,14 +335,45 @@ async function gravar(corpo: Record<string, unknown>, u: string) {
       );
       return { id };
     }
-    case 'arquivo.salvar':
-      await cx.execute(
-        `UPDATE sinapse_arquivos
+    case 'arquivo.salvar': {
+      const id = texto(corpo.id), novo = texto(corpo.corpo);
+      /* Antes de sobrescrever, o corpo de antes vira uma versão: uma a cada 10
+         minutos de escrita, e na hora se a gravação nova encolhe o arquivo em
+         mais de um quarto, que é o desenho de texto sumindo e não de alguém
+         digitando. A cópia anda de tabela para tabela dentro do banco, então o
+         corpo antigo nem viaja pela rede. Tudo numa transação: a versão, a
+         escrita e a poda das velhas (ficam as 60 mais novas de cada arquivo). */
+      const limite = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      /* A trava contra texto sumindo, do lado de cá: perder mais da metade de
+         um arquivo grande numa escrita só não passa sem a confirmação que a tela
+         pede (`confirmaEncolher`). Cobre a aba antiga, de antes da trava da
+         tela, e qualquer caminho que escape dela. */
+      const confirma = corpo.confirmaEncolher === true ? 1 : 0;
+      const feitas = await cx.batch([
+        {
+          sql: `INSERT INTO sinapse_arquivos_versoes (arquivo_id, usuario_id, nome, corpo, criado_em)
+                SELECT a.id, a.usuario_id, a.nome, a.corpo, ? FROM sinapse_arquivos a
+                 WHERE a.id = ? AND a.usuario_id = ? AND a.corpo <> ? AND length(a.corpo) > 0
+                   AND (NOT EXISTS (SELECT 1 FROM sinapse_arquivos_versoes v
+                                     WHERE v.arquivo_id = a.id AND v.criado_em > ?)
+                        OR (length(a.corpo) > 2000 AND length(?) < length(a.corpo) * 0.75))`,
+          args: [t, id, u, novo, limite, novo],
+        },
+        {
+          sql: `DELETE FROM sinapse_arquivos_versoes
+                 WHERE arquivo_id = ? AND usuario_id = ? AND id NOT IN (
+                   SELECT id FROM sinapse_arquivos_versoes WHERE arquivo_id = ? AND usuario_id = ?
+                    ORDER BY criado_em DESC LIMIT 60)`,
+          args: [id, u, id, u],
+        },
+        {
+          sql: `UPDATE sinapse_arquivos
             SET nome = ?, descricao = ?, corpo = ?, notas = ?, margem = ?, postits = COALESCE(?, postits),
                 propostas_ia = COALESCE(?, propostas_ia), atualizado_em = ?
-          WHERE id = ? AND usuario_id = ?`,
-        [
-          texto(corpo.nome), texto(corpo.desc), texto(corpo.corpo),
+          WHERE id = ? AND usuario_id = ?
+            AND (? = 1 OR length(corpo) <= 5000 OR length(?) >= length(corpo) * 0.5)`,
+          args: [
+          texto(corpo.nome), texto(corpo.desc), novo,
           /* As notas viajam já serializadas: elas se prendem a marcas dentro do
              corpo, então gravar as duas coisas na mesma escrita é o que impede
              uma nota apontar para uma marca que a outra escrita ainda não tem. */
@@ -354,12 +385,29 @@ async function gravar(corpo: Record<string, unknown>, u: string) {
           /* As propostas da IA ainda não decididas: uma aba antiga, que não
              as conhece, não as apaga. */
           typeof corpo.propostasIA === 'string' ? corpo.propostasIA : null,
-          t, texto(corpo.id), u,
-        ],
-      );
+          t, id, u, confirma, novo,
+          ],
+        },
+      ], 'write');
+      /* Nenhuma linha mudou: ou o arquivo não é desta conta (nada a dizer), ou
+         a trava segurou a escrita, e a tela precisa saber que não entrou. */
+      if (!feitas[2].rowsAffected && !confirma) {
+        const existe = await cx.execute('SELECT 1 FROM sinapse_arquivos WHERE id = ? AND usuario_id = ?', [id, u]);
+        if (existe.rows.length) return { recusado: 'encolheu' };
+      }
       return { ok: true };
+    }
     case 'arquivo.excluir':
-      await cx.execute('DELETE FROM sinapse_arquivos WHERE id = ? AND usuario_id = ?', [texto(corpo.id), u]);
+      /* O arquivo apagado deixa a última versão guardada: a exclusão também
+         tem volta. */
+      await cx.batch([
+        {
+          sql: `INSERT INTO sinapse_arquivos_versoes (arquivo_id, usuario_id, nome, corpo, criado_em)
+                SELECT id, usuario_id, nome, corpo, ? FROM sinapse_arquivos WHERE id = ? AND usuario_id = ? AND length(corpo) > 0`,
+          args: [t, texto(corpo.id), u],
+        },
+        { sql: 'DELETE FROM sinapse_arquivos WHERE id = ? AND usuario_id = ?', args: [texto(corpo.id), u] },
+      ], 'write');
       return { ok: true };
 
     /* Esvaziar uma pasta antes de apagá-la. Numa instrução só, e não um UPDATE

@@ -227,6 +227,20 @@ const SCHEMA = [
      minutos    INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (usuario_id, hora)
    )`,
+
+  /* As versões anteriores de cada arquivo: o corpo como estava antes de uma
+     gravação o sobrescrever. É a rede contra perder texto. Sem chave estrangeira
+     de propósito: apagar o arquivo não leva as versões junto, e elas continuam
+     servindo para trazê-lo de volta. Ver `arquivo.salvar` em `dados.ts`. */
+  `CREATE TABLE IF NOT EXISTS sinapse_arquivos_versoes (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     arquivo_id TEXT NOT NULL,
+     usuario_id TEXT NOT NULL,
+     nome       TEXT NOT NULL DEFAULT '',
+     corpo      TEXT NOT NULL,
+     criado_em  TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_versoes_arquivo ON sinapse_arquivos_versoes (arquivo_id, criado_em)`,
 ];
 
 /**
