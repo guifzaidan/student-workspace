@@ -1143,6 +1143,12 @@ html.tema-revelando::view-transition-new(root) { z-index: 1; animation: tema-rev
    figura teria o tamanho da imagem e a imagem o da figura, e a conta não fecha.
    O corpo contém a flutuação, senão uma imagem no fim vazaria para fora dele. */
 .arquivo-corpo { display: flow-root; }
+/* Transição escrita no próprio texto (o estilo calculado que vem junto do que
+   se cola) fica parada: o respiro que empurra uma linha para a folha seguinte
+   entrava animado, a paginação media no meio do caminho, e a linha ficava
+   atravessando a quebra. O conserto da estrutura já tira esse estilo; isto
+   segura o que chegar antes dele. O mapa mental tem as animações dele. */
+.arquivo-corpo [style*="transition"]:not(figure *) { transition: none !important; }
 /* Na tela do arquivo só o texto se seleciona. Um arrasto que começava no
    cinza ao lado da folha, no número da página ou no índice abria uma seleção
    da página inteira, índice, numeração, cabeçalho, que o editor não
@@ -12311,12 +12317,28 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
     if (alvo._encolherOk) return false;
     var antes = alvo._gravado, agora = alvo.corpo || "";
     if (typeof antes !== "string") return false;
-    return antes.length - agora.length > TETO_ENCOLHER && agora.length < antes.length * 0.7;
+    if (!(antes.length - agora.length > TETO_ENCOLHER && agora.length < antes.length * 0.7)) return false;
+    /* O HTML encolheu; o que conta é o texto. Tirar o estilo colado de uma
+       tabela encolhe o HTML pela metade sem tirar uma letra, e isso não é
+       texto sumindo: passa, e o servidor recebe a confirmação. Só o texto
+       que some de verdade para a gravação e pergunta. A conta é feita só
+       aqui, quando o HTML já encolheu, e não a cada tecla. */
+    var letrasAntes = letrasDe(antes), letrasAgora = letrasDe(agora);
+    if (letrasAntes - letrasAgora <= TETO_ENCOLHER / 5 || letrasAgora >= letrasAntes * 0.7) {
+      alvo._encolherOk = true;
+      return false;
+    }
+    return true;
   }
+  /* Lido num <template>, que não baixa imagem nem roda nada: é só contar. */
+  function textoDe(html) {
+    var molde = document.createElement("template");
+    molde.innerHTML = html;
+    return molde.content.textContent;
+  }
+  function letrasDe(html) { return textoDe(html).replace(/\s+/g, "").length; }
   function palavrasDe(html) {
-    var tmp = document.createElement("div");
-    tmp.innerHTML = html;
-    return (tmp.textContent.match(/\S+/g) || []).length;
+    return (textoDe(html).match(/\S+/g) || []).length;
   }
   function perguntarEncolhimento(alvo) {
     /* Outra caixa que tomou o lugar desta não pode deixar a gravação presa
@@ -13369,6 +13391,83 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
       abrirBlocoQuebrado(quebrado);
       n++;
     }
+    n += consertarTabelas(raiz);
+    /* O estilo que vem junto de uma página copiada inteira (o Gemini manda o
+       estilo calculado de cada célula: animation, transition, inset, zoom...).
+       O `transition: all` sozinho já bagunçava a paginação: o respiro que
+       empurra uma linha para a folha seguinte entrava animado, e a medida
+       saía errada. Fica só o que é sentido no texto. */
+    Array.prototype.forEach.call(raiz.querySelectorAll('[style*="transition"], [style*="animation"], [style*="inset"]'), function (el) {
+      if (el.closest && el.closest('[contenteditable="false"]')) return;
+      if (el.closest && el.closest("table")) limparEstiloDeTabela(el); else limparEstiloColado(el);
+      n++;
+    });
+    return n;
+  }
+
+  /* ── As tabelas ──
+     Uma tabela só se desmonta de dois jeitos, e os dois deixavam rastro no
+     texto: linhas dentro de uma célula (do grifo antigo, que recortava a
+     seleção e a reinseria dentro da marca, ou de linhas coladas com o cursor
+     numa célula), e, depois de gravar e abrir de novo, linhas de uma célula
+     só, vazias, em volta das que tinham ido parar lá dentro. */
+  var SECAO_TABELA = /^(TABLE|THEAD|TBODY|TFOOT)$/;
+  function consertarTabelas(raiz) {
+    var n = 0, colocadas = new Set();
+    /* Linha (ou célula solta) fora do lugar volta a ser linha da tabela, logo
+       depois da linha em que estava (e depois das que já voltaram dela, para a
+       ordem ficar a mesma). */
+    for (var guarda = 0; guarda < 2000; guarda++) {
+      var perdida = Array.prototype.find.call(raiz.querySelectorAll("tr, td, th"), function (el) {
+        var pai = el.parentNode;
+        if (!pai) return false;
+        if (el.tagName === "TR") return !SECAO_TABELA.test(pai.nodeName) && !!(el.parentElement && el.parentElement.closest("tr"));
+        return pai.nodeName !== "TR" && !!(el.parentElement && el.parentElement.closest("tr"));
+      });
+      if (!perdida) break;
+      var dona = perdida.parentElement.closest("tr");
+      var linha = perdida;
+      if (perdida.tagName !== "TR") {
+        linha = document.createElement("tr");
+        var x = perdida;
+        while (x && (x.nodeName === "TD" || x.nodeName === "TH" || (x.nodeType === 3 && !x.textContent.trim()))) {
+          var prox = x.nextSibling;
+          linha.appendChild(x);
+          x = prox;
+        }
+      }
+      var depoisDe = dona;
+      while (depoisDe.nextElementSibling && colocadas.has(depoisDe.nextElementSibling)) depoisDe = depoisDe.nextElementSibling;
+      depoisDe.after(linha);
+      colocadas.add(linha);
+      n++;
+    }
+    /* A marca ou o embrulho que ficou vazio dentro da célula sai junto. */
+    Array.prototype.forEach.call(raiz.querySelectorAll("td mark, th mark, td span, th span"), function (m) {
+      if (!m.textContent && !m.querySelector("img, br")) m.remove();
+    });
+    /* A grade: com células mescladas na vertical, linha mais curta é normal, e
+       a tabela fica como está. Sem elas, a linha vazia e curta (o rastro)
+       sai, e a linha curta com texto ganha as células que faltam. */
+    Array.prototype.forEach.call(raiz.querySelectorAll("table"), function (t) {
+      /* A tabela que veio de fora usa o desenho das tabelas do editor: as
+         bordas dela vinham no estilo colado, que sai. */
+      if (!t.classList.contains("tabela-texto")) { t.classList.add("tabela-texto"); n++; }
+      if (t.querySelector("td[rowspan]:not([rowspan='1']), th[rowspan]:not([rowspan='1'])")) return;
+      var linhas = Array.prototype.filter.call(t.querySelectorAll("tr"), function (l) { return l.closest("table") === t; });
+      var largura = function (l) {
+        return Array.prototype.reduce.call(l.children, function (s, c) { return s + (/^(TD|TH)$/.test(c.tagName) ? (c.colSpan || 1) : 0); }, 0);
+      };
+      var colunas = linhas.reduce(function (m, l) { return Math.max(m, largura(l)); }, 0);
+      linhas.forEach(function (l) {
+        var w = largura(l);
+        if (w >= colunas) return;
+        if (!l.textContent.trim() && !l.querySelector("img")) { l.remove(); n++; return; }
+        var molde = l.lastElementChild && /^(TD|TH)$/.test(l.lastElementChild.tagName) ? l.lastElementChild.tagName : "TD";
+        for (; w < colunas; w++) { var cel = document.createElement(molde); cel.innerHTML = "<br>"; l.appendChild(cel); }
+        n++;
+      });
+    });
     return n;
   }
   function abrirBlocoQuebrado(el) {
@@ -13405,7 +13504,16 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
     Array.prototype.slice.call(raiz.querySelectorAll("*")).forEach(function (el) {
       if (!raiz.contains(el)) return;
       if (el.tagName === "O:P") { el.remove(); return; }
-      if (el.closest("table") || el.tagName === "IMG") return;
+      if (el.tagName === "IMG") return;
+      /* A tabela mantém o que é dela (a largura das colunas, o fundo e o
+         alinhamento das células, o negrito e a cor do texto); o resto do
+         estilo calculado da página de origem sai, como no texto. */
+      if (el.closest("table")) {
+        if (el.hasAttribute("style")) limparEstiloDeTabela(el);
+        ["id", "lang", "dir"].forEach(function (a) { el.removeAttribute(a); });
+        if (/(^|\s)Mso/.test(el.className)) el.removeAttribute("class");
+        return;
+      }
       /* O Docs embrulha tudo num <b> de peso normal, que só existe para
          carregar a marca dele. */
       if ((el.tagName === "B" && /^(normal|400)$/.test(el.style.fontWeight)) || el.tagName === "FONT") {
@@ -13448,6 +13556,23 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
     if (fundo && !fundoVazio(fundo)) fica.push("background-color:" + fundo);
     if (/^(center|right)$/.test(alinha)) fica.push("text-align:" + alinha);
     if (/^(super|sub)$/.test(sobe)) fica.push("vertical-align:" + sobe);
+    if (fica.length) el.setAttribute("style", fica.join(";"));
+    else el.removeAttribute("style");
+  }
+
+  /* O mesmo crivo, para dentro da tabela: além do que fica no texto, a largura
+     da tabela e das colunas (em px ou %) e o alinhamento vertical da célula,
+     que são a forma da própria tabela. Posição, transição, animação, altura
+     de linha forçada e o resto do estilo calculado saem. */
+  function limparEstiloDeTabela(el) {
+    var s = el.style, largura = s.width, minimo = s.minWidth, vertical = s.verticalAlign;
+    limparEstiloColado(el);
+    var fica = el.getAttribute("style") ? [el.getAttribute("style")] : [];
+    if (/^(TABLE|COL|COLGROUP|TD|TH)$/.test(el.tagName)) {
+      if (/^\d+(\.\d+)?(px|%)$/.test(largura)) fica.push("width:" + largura);
+      if (/^\d+(\.\d+)?(px|%)$/.test(minimo)) fica.push("min-width:" + minimo);
+      if (/^(TD|TH)$/.test(el.tagName) && /^(top|middle|bottom)$/.test(vertical)) fica.push("vertical-align:" + vertical);
+    }
     if (fica.length) el.setAttribute("style", fica.join(";"));
     else el.removeAttribute("style");
   }
@@ -13574,6 +13699,37 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
   /* Colar um print é o caminho mais curto, e o mais usado: o que vem da área de
      transferência entra aqui antes de o navegador colar a sua própria versão,
      que seria uma data: URL dentro do texto. */
+  function colarLinhasNaTabela(cel, fragmento) {
+    var linhaAtual = cel.closest("tr"), tabela = cel.closest("table");
+    if (!linhaAtual || !tabela) return;
+    var colunas = Array.prototype.reduce.call(tabela.rows, function (m, l) {
+      return Math.max(m, Array.prototype.reduce.call(l.cells, function (s, c) { return s + (c.colSpan || 1); }, 0));
+    }, 1);
+    var depoisDe = linhaAtual, primeira = null;
+    Array.prototype.forEach.call(fragmento.querySelectorAll("tr"), function (lc) {
+      var origem = Array.prototype.filter.call(lc.children, function (c) { return /^(TD|TH)$/.test(c.tagName); });
+      if (!origem.length) return;
+      var nova = document.createElement("tr");
+      for (var i = 0; i < colunas; i++) {
+        var td = document.createElement("td");
+        var conteudo = i < origem.length ? origem[i].innerHTML.trim() : "";
+        /* Mais células do que colunas: as que sobram vão para a última, para
+           nada do que se colou ficar de fora. */
+        if (i === colunas - 1 && origem.length > colunas) {
+          conteudo = origem.slice(i).map(function (c) { return c.innerHTML.trim(); }).filter(Boolean).join(" ");
+        }
+        td.innerHTML = conteudo || "<br>";
+        nova.appendChild(td);
+      }
+      depoisDe.after(nova);
+      depoisDe = nova;
+      if (!primeira) primeira = nova;
+    });
+    if (primeira) porCursorEm(primeira.cells[0]);
+    consertarEstrutura(arquivoCorpo);
+    salvarTexto();
+  }
+
   arquivoCorpo.addEventListener("paste", function (e) {
     var dados = e.clipboardData;
     if (!dados) return;
@@ -13585,6 +13741,16 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
        que é o arquivo de verdade e não um endereço que pode não abrir. */
     var html = dados.getData("text/html");
     var molde = html ? colado(html) : null;
+    /* Linhas de tabela coladas com o cursor numa célula: o navegador as punha
+       dentro da célula, e a tabela se desmontava (uma tabelinha presa na
+       primeira coluna e, depois de gravar, linhas vazias de uma célula só). Elas
+       entram como linhas desta tabela, logo abaixo da linha do cursor. */
+    var celColar = celulaDoCursor();
+    if (molde && celColar && molde.content.querySelector("tr")) {
+      e.preventDefault();
+      colarLinhasNaTabela(celColar, molde.content);
+      return;
+    }
     if (molde && (molde.content.textContent.trim() || (!imagens.length && molde.content.querySelector("img")))) {
       e.preventDefault();
       document.execCommand("insertHTML", false, molde.innerHTML);
@@ -14222,35 +14388,42 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
     if (juntar !== false) pai.normalize();
   }
 
-  /* Envolve o que está selecionado. A seleção pode cruzar a borda de blocos,
-     meia frase aqui, meia ali, e aí `surroundContents` recusa. Por isso o
-     trabalho é feito bloco a bloco: cada pedaço ganha a sua marca, e nenhuma
-     delas acaba contendo um parágrafo inteiro por dentro. */
+  /* Envolve o que está selecionado, texto por texto: cada pedaço de texto que
+     a seleção pega ganha a sua marca, e nenhum elemento sai do lugar. Antes o
+     trabalho era bloco a bloco, e quando a seleção cruzava células de uma
+     tabela (ou itens, ou parágrafos dentro de um bloco) o plano B recortava o
+     trecho inteiro e o reinseria dentro da marca: as linhas da tabela iam
+     parar dentro da primeira célula, e a tabela se desmontava. A marca nunca
+     contém estrutura; só texto, e o que já envolvia o texto fica em volta. */
+  var PAI_ESTRUTURAL = /^(TABLE|THEAD|TBODY|TFOOT|TR|COLGROUP|UL|OL|DL)$/;
   function envolverSelecao(fazMarca) {
     var sel = window.getSelection();
     if (!sel || !sel.rangeCount || sel.isCollapsed) return [];
     var r = sel.getRangeAt(0);
     if (!arquivoCorpo.contains(r.commonAncestorContainer)) return [];
 
-    var blocos = Array.prototype.filter.call(arquivoCorpo.children, function (b) {
-      return r.intersectsNode(b);
-    });
-    if (!blocos.length) blocos = [r.commonAncestorContainer];
+    var raiz = r.commonAncestorContainer.nodeType === 3 ? r.commonAncestorContainer.parentNode : r.commonAncestorContainer;
+    var andador = document.createTreeWalker(raiz, NodeFilter.SHOW_TEXT), textos = [];
+    if (r.commonAncestorContainer.nodeType === 3) textos.push(r.commonAncestorContainer);
+    else while (andador.nextNode()) if (r.intersectsNode(andador.currentNode)) textos.push(andador.currentNode);
 
     var feitas = [];
-    blocos.forEach(function (b) {
-      var pedaco = r.cloneRange();
-      /* Recorta o trecho ao bloco: o que começa antes dele começa na borda. */
-      if (!b.contains(pedaco.startContainer)) pedaco.setStart(b, 0);
-      if (!b.contains(pedaco.endContainer)) pedaco.setEnd(b, b.childNodes.length);
-      if (pedaco.collapsed || !pedaco.toString().trim()) return;
+    textos.forEach(function (t) {
+      var pai = t.parentNode;
+      if (!pai || PAI_ESTRUTURAL.test(pai.nodeName) || (pai.closest && pai.closest('[contenteditable="false"]'))) return;
+      var ini = t === r.startContainer ? r.startOffset : 0;
+      var fim = t === r.endContainer ? r.endOffset : t.data.length;
+      if (fim <= ini) return;
+      var pedaco = t.data.slice(ini, fim);
+      /* Espaço solto entre blocos não é texto de ninguém: marcá-lo criaria uma
+         linha vazia entre eles. Entre palavras ele é marcado, para o grifo
+         não ficar com buracos. */
+      if (!pedaco.trim() && Array.prototype.some.call(pai.children || [], function (f) { return BLOCO_ESTRUTURA.test(f.tagName); })) return;
+      if (fim < t.data.length) t.splitText(fim);
+      if (ini > 0) t = t.splitText(ini);
       var marca = fazMarca();
-      try {
-        pedaco.surroundContents(marca);
-      } catch (e) {
-        marca.appendChild(pedaco.extractContents());
-        pedaco.insertNode(marca);
-      }
+      t.parentNode.insertBefore(marca, t);
+      marca.appendChild(t);
       feitas.push(marca);
     });
     sel.removeAllRanges();
@@ -17335,6 +17508,12 @@ input:checked + .switch::after { transform: translateX(16px); background: var(--
   function unidadesDoTexto() {
     var u = [];
     function juntar(el, sel) {
+      /* O que não se move não é pedaço: a definição das colunas da tabela
+         (<colgroup>, que o Gemini manda em toda tabela) mede a altura dela
+         inteira, mas empurrá-la não desce nada. A conta somava esse empurrão
+         que não aconteceu, e dali em diante todas as quebras saíam erradas,
+         com linhas atravessando o vão entre as folhas. */
+      if (/^(COLGROUP|COL|SCRIPT|STYLE|TEMPLATE)$/.test(el.tagName) || getComputedStyle(el).display === "none") return;
       if (!abrir(el)) { u.push({ el: el, sel: sel }); return; }
       var embrulho = EMBRULHO.test(el.tagName);
       Array.prototype.forEach.call(el.children, function (f, j) {
